@@ -1,0 +1,40 @@
+---
+title: "EOFs"
+format: html
+editor: visual
+---
+
+So it looks like...
+
+```{r}
+X = data.frame(list(x1=c(1,2),x2=c(2,5)))
+Xadj = scale(X, scale = FALSE)
+# no 1/sqrt(T-1) b/c T=2
+```
+
+```{r}
+svdXadj = svd(Xadj)
+```
+
+```{r}
+Xprcomp = prcomp(X, center = TRUE, retx = TRUE)
+```
+
+
+# These two are equal:
+```{r}
+Xprcomp$rotation
+```
+
+```{r}
+svdXadj$v
+```
+
+# And these two are equal:
+```{r}
+Xprcomp$x
+```
+
+```{r}
+svdXadj$u %*% diag(svdXadj$d)
+```

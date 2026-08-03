@@ -1,0 +1,338 @@
+---
+title: "plotting attempts"
+format: html
+editor: visual
+---
+
+```{r results='hide',message=FALSE, warning=FALSE}
+library("dplyr")
+library("ggplot2")
+library("spacetime")
+library("STRbook")
+library("tidyr")
+library("dplyr")
+library("tsibble")
+library("feasts")
+library("fable")
+```
+
+# get data
+
+```{r message=FALSE, warning=FALSE}
+data("NOAA_df_1990", package = "STRbook")
+Tmax <- NOAA_df_1990 |> 
+  filter(proc == "Tmax"   # only max temperature
+         & month %in% 5:9   # May to September
+         & year == 1993      # year of 1993
+)
+Tmax$t <- Tmax$julian - min(Tmax$julian) + 1   # create a new time variable
+```
+
+# preprocessing
+
+## get rid of excess cols
+
+```{r}
+Tmax = Tmax |> select(!(julian:day), -proc)
+```
+
+## into tsibble world
+
+```{r}
+Tmax_tsib = Tmax |> 
+  tsibble(key = c(id, lat, lon), index = date)
+```
+
+```{r}
+Tmax_tsib
+```
+
+### missing values
+
+```{r}
+Tmax_tsib |> scan_gaps()
+```
+
+```{r}
+Tmax_tsib = Tmax_tsib |> fill_gaps()
+```
+
+```{r}
+# for lm
+Tmax_no_nas = Tmax_tsib |> 
+  as_tibble() |> 
+  group_by(id) |> 
+  filter(!any(is.na(z)))
+
+# for difference, STL
+Tmax_tsib_no_nas = Tmax_no_nas |> 
+  select(-t) |> 
+  as_tsibble(key = c(id, lat, lon), index = date)
+```
+
+# Detrending
+
+## book's method: fit a lm()
+
+```{r}
+lm1 <- lm(z ~ lat + t + I(t^2), data = Tmax_no_nas)
+Tmax_no_nas$residuals <- residuals(lm1)
+```
+
+### convert to (time)x(site)
+```{r}
+lm_data = Tmax_no_nas |>
+  select(id, date, residuals) |> 
+  pivot_wider(names_from = id, values_from = residuals) |> 
+  select(-date)
+```
+
+## differencing
+
+```{r}
+Tmax_tsib_no_nas_diff <- Tmax_tsib_no_nas |> 
+  mutate(z_diff = difference(z)) |> 
+  filter_index("1993-05-02" ~ .)
+```
+
+### convert to (time)x(site)
+```{r}
+diff_data = Tmax_tsib_no_nas_diff |> 
+  as_tibble() |> 
+  ungroup() |> 
+  select(id, date, z_diff) |> 
+  pivot_wider(names_from = id, values_from = z_diff) |>
+  select(-date)
+```
+
+## STL decomp
+
+```{r}
+stl_data = Tmax_tsib_no_nas |> 
+  model(
+    STL(z ~ season("1 year"))
+) |> 
+  components()
+```
+
+### convert to (time)x(site)
+```{r}
+stl_data = stl_data |> 
+  as_tibble() |> 
+  ungroup() |> 
+  # arrange(lat) |> 
+  select(id, date, remainder)
+```
+
+```{r}
+stl_data = stl_data |> 
+  pivot_wider(names_from = id, values_from = remainder) |>
+  select(-date)
+```
+
+# EOF
+
+```{r}
+nT = nrow(lm_data)
+
+scaled_stl_data = (1/sqrt(nT - 1)) * scale(stl_data, scale = FALSE)
+scaled_lm_data = (1/sqrt(nT - 1)) * scale(lm_data, scale = FALSE)
+scaled_diff_data = (1/sqrt(nT - 1)) * scale(diff_data, scale = FALSE)
+```
+
+```{r}
+svd_stl = svd(scaled_stl_data)
+svd_lm = svd(scaled_lm_data)
+svd_diff = svd(scaled_diff_data)
+```
+
+
+## PC Time Series
+
+"The matrix U returned from svd contains the principal component time series in wide-table format (i.e., each column corresponds to a time series associated with an EOF)."
+
+It makes sense for the geom_smooth for STL to be near zero, because geom_smooth uses loess, and that's the L in STL.
+```{r}
+us = data.frame(list(
+  stl = svd_stl$u[,1]*sqrt(nT - 1),
+  lm = svd_lm$u[,1]*sqrt(nT - 1),
+  diff = c(NA, svd_diff$u[,1]*sqrt(nT - 1))
+)) |> 
+  pivot_longer(cols = everything()) |> 
+  mutate(t = rep(seq.int(1, nT),3))
+```
+
+```{r}
+us |> 
+  ggplot() + 
+  geom_line(aes(x=t, y = value, color = name)) +
+  geom_smooth(aes(x=t, y = value, color = name), se = FALSE)
+```
+
+## PC Loadings
+
+Loadings = your PC's in terms of your original basis.
+Since each column of V is a PC in term of your original basis, it's just the V of your SVD.
+
+Also, because V is orthonormal, V^t = V^(-1) = your original basis in terms of your PC basis.
+
+With this in mind, I suppose the only thing to make certain of is that you don't mix up naming your rows (i.e. your original variables' ordering upon input into SVD)
+
+```{r}
+lookup_loc = Tmax |> 
+  select(id, lat, lon) |> 
+  distinct() |> 
+  mutate(id = as.character(id))
+```
+
+
+```{r}
+all(colnames(diff_data) == colnames(stl_data))
+all(colnames(lm_data) == colnames(stl_data))
+```
+
+```{r}
+loadings_lm = svd_lm$v
+loadings_lm = loadings_lm |> 
+  as.data.frame() |> 
+  mutate(id = colnames(lm_data))
+```
+
+```{r}
+loadings_lm = 
+  left_join(loadings_lm, lookup_loc, by = join_by(id)) |> 
+  relocate(id, lat, lon)
+```
+
+```{r}
+loadings_diff = svd_diff$v
+loadings_diff = loadings_diff |> 
+  as.data.frame() |> 
+  mutate(id = colnames(diff_data))
+```
+
+```{r}
+loadings_diff = 
+  left_join(loadings_diff, lookup_loc, by = join_by(id)) |> 
+  relocate(id, lat, lon)
+```
+
+```{r}
+loadings_stl = svd_stl$v
+loadings_stl = loadings_stl |> 
+  as.data.frame() |> 
+  mutate(id = colnames(stl_data))
+```
+
+```{r}
+loadings_stl = 
+  left_join(loadings_stl, lookup_loc, by = join_by(id)) |> 
+  relocate(id, lat, lon)
+```
+
+### Plot
+
+```{r}
+states <- ggplot2::map_data("state")
+```
+
+
+
+```{r}
+plot_loadings_stl = loadings_stl |> 
+  ggplot() +
+  geom_path(data = states, mapping = aes(x = long, y = lat, group = group)) +
+  geom_point(mapping = aes(x = lon, y = lat, colour = V2)) +
+  # scale_color_gradientn(colors = c("red", "green", "blue")) +
+  scale_color_gradient2(low = "red", mid = "green", high = "red") +
+  ggtitle("STL")
+```
+
+```{r}
+plot_loadings_stl +
+  geom_path(data = states, mapping = aes(x = long, y = lat, group = group))
+```
+
+
+```{r}
+plot_loadings_lm = loadings_lm |> 
+  ggplot() +
+  geom_path(data = states, mapping = aes(x = long, y = lat, group = group))  + 
+  geom_point(mapping = aes(x = lon, y = lat, colour = V2)) +
+  # scale_color_gradientn(colors = c("red", "green", "blue")) +
+  scale_color_gradient2(low = "red", mid = "green", high = "red") +
+  ggtitle("lm")
+```
+
+```{r}
+plot_loadings_diff = loadings_diff |> 
+  ggplot() +
+  geom_path(data = states, mapping = aes(x = long, y = lat, group = group))  + 
+  geom_point(mapping = aes(x = lon, y = lat, colour = V2)) +
+  # scale_color_gradientn(colors = c("red", "green", "blue")) +
+  scale_color_gradient2(low = "red", mid = "green", high = "red") +
+  ggtitle("diff")
+```
+
+If you swap out PC1 (V1) for PC2 (V2)...
+```{r}
+plot_loadings_stl
+plot_loadings_diff
+plot_loadings_lm
+```
+
+I wonder if PC1 and PC2 are getting swapped in these...
+Lambda = d^2
+```{r}
+svd_diff$pct_var = svd_diff$d**2 / sum(svd_diff$d**2)
+svd_lm$pct_var = svd_lm$d**2 / sum(svd_lm$d**2)
+svd_stl$pct_var = svd_stl$d**2 / sum(svd_stl$d**2)
+```
+
+#### Most influential ts'es
+sort V1, take top 3 largest values's associated loc id's
+```{r}
+top_stl = c(3919, 13988)#, 93997)
+top_diff = c(94830, 14825)#, 14827)
+top_lm = c(94860, 14827)#, 94846)
+top_all = c(top_stl, top_diff, top_lm)
+```
+
+```{r}
+Tmax_tsib |> 
+  filter(id %in% top_all) |> 
+  mutate(
+    method = if_else(id %in% top_stl, "STL", "Diff/lm"),
+    id = as.character(id)
+  ) |> 
+  ggplot(aes(x = t, y = z, colour = method)) +
+  geom_line(aes(linetype = id))
+```
+
+sort V2, take top 3 largest values's associated loc id's
+they're all the same...
+```{r}
+top_stl = c(3919, 93997)
+top_diff = c(3919, 93997) 
+top_lm = c(3919, 93997) # these are in the top 3 of STL's V1!
+top_all = c(top_stl, top_diff, top_lm)
+```
+
+what about V3
+```{r}
+top_stl = c(14910, 13964) # took one from +, one from -
+# top_diff = c() 
+top_lm = c(13964, 93950) # these are in the top 3 of STL's V1!
+top_all = c(top_diff, top_lm)
+```
+
+```{r}
+Tmax_tsib |> 
+  filter(id %in% top_all) |> 
+  mutate(
+    method = if_else(id %in% top_stl, "STL", "Diff/lm"),
+    id = as.character(id)
+  ) |> 
+  ggplot(aes(x = t, y = z, colour = method)) +
+  geom_line(aes(linetype = id))
+```

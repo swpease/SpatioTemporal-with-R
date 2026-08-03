@@ -1,0 +1,164 @@
+---
+title: "EOF Output Comparison for Different Detrending Methods"
+format: html
+editor: visual
+---
+
+```{r results='hide',message=FALSE, warning=FALSE}
+library("dplyr")
+library("ggplot2")
+library("spacetime")
+library("STRbook")
+library("tidyr")
+library("dplyr")
+library("tsibble")
+library("feasts")
+library("fable")
+```
+
+# get data
+
+```{r message=FALSE, warning=FALSE}
+data("NOAA_df_1990", package = "STRbook")
+Tmax <- NOAA_df_1990 |> 
+  filter(proc == "Tmax"   # only max temperature
+         & month %in% 5:9   # May to September
+         & year == 1993      # year of 1993
+)
+Tmax$t <- Tmax$julian - min(Tmax$julian) + 1   # create a new time variable
+```
+
+# preprocessing
+
+## get rid of excess cols
+
+```{r}
+Tmax = Tmax |> select(!(julian:day), -proc)
+```
+
+## into tsibble world
+
+```{r}
+Tmax_tsib = Tmax |> 
+  tsibble(key = c(id, lat, lon), index = date)
+```
+
+```{r}
+Tmax_tsib
+```
+
+### missing values
+
+```{r}
+Tmax_tsib |> scan_gaps()
+```
+
+```{r}
+Tmax_tsib = Tmax_tsib |> fill_gaps()
+```
+
+```{r}
+# for lm
+Tmax_no_nas = Tmax_tsib |> 
+  as_tibble() |> 
+  group_by(id) |> 
+  filter(!any(is.na(z)))
+
+# for difference, STL
+Tmax_tsib_no_nas = Tmax_no_nas |> 
+  select(-t) |> 
+  as_tsibble(key = c(id, lat, lon), index = date)
+```
+
+# Detrending
+
+## book's method: fit a lm()
+
+```{r}
+lm1 <- lm(z ~ lat + t + I(t^2), data = Tmax_no_nas)
+Tmax_no_nas$residuals <- residuals(lm1)
+```
+
+### convert to (time)x(site)
+```{r}
+lm_data = Tmax_no_nas |>
+  select(id, date, residuals) |> 
+  pivot_wider(names_from = id, values_from = residuals) |> 
+  select(-date)
+```
+
+## differencing
+
+```{r}
+Tmax_tsib_no_nas_diff <- Tmax_tsib_no_nas |> 
+  mutate(z_diff = difference(z)) |> 
+  filter_index("1993-05-02" ~ .)
+```
+
+### convert to (time)x(site)
+```{r}
+diff_data = Tmax_tsib_no_nas_diff |> 
+  as_tibble() |> 
+  ungroup() |> 
+  select(id, date, z_diff) |> 
+  pivot_wider(names_from = id, values_from = z_diff) |>
+  select(-date)
+```
+
+## STL decomp
+
+```{r}
+stl_data = Tmax_tsib_no_nas |> 
+  model(
+    STL(z ~ season("1 year"))
+) |> 
+  components()
+```
+
+### convert to (time)x(site)
+```{r}
+stl_data = stl_data |> 
+  as_tibble() |> 
+  ungroup() |> 
+  # arrange(lat) |> 
+  select(id, date, remainder)
+```
+
+```{r}
+stl_data = stl_data |> 
+  pivot_wider(names_from = id, values_from = remainder) |>
+  select(-date)
+```
+
+# EOF
+
+```{r}
+nT = nrow(lm_data)
+
+scaled_stl_data = (1/sqrt(nT - 1)) * scale(stl_data, scale = FALSE)
+scaled_lm_data = (1/sqrt(nT - 1)) * scale(lm_data, scale = FALSE)
+scaled_diff_data = (1/sqrt(nT - 1)) * scale(diff_data, scale = FALSE)
+```
+
+```{r}
+svd_stl = svd(scaled_stl_data)
+svd_lm = svd(scaled_lm_data)
+svd_diff = svd(scaled_diff_data)
+```
+
+It makes sense for the geom_smooth for STL to be near zero, because geom_smooth uses loess, and that's the L in STL.
+
+```{r}
+us = data.frame(list(
+  stl = svd_stl$u[,1]*sqrt(nT - 1),
+  lm = svd_lm$u[,1]*sqrt(nT - 1),
+  diff = c(NA, svd_diff$u[,1]*sqrt(nT - 1))
+)) |> 
+  pivot_longer(cols = everything()) |> 
+  mutate(t = rep(seq.int(1, nT),3))
+
+us |> 
+  ggplot() + 
+  geom_line(aes(x=t, y = value, color = name)) +
+  geom_smooth(aes(x=t, y = value, color = name), se = FALSE)
+```

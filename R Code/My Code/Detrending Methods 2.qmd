@@ -1,0 +1,227 @@
+---
+title: "Detrending Methods"
+format: html
+editor: visual
+---
+
+Same as 'Detrending Methods.qmd', but subsetting data to lon -100 to -95
+```{r results='hide',message=FALSE, warning=FALSE}
+library("dplyr")
+library("ggplot2")
+library("spacetime")
+library("STRbook")
+library("tidyr")
+library("dplyr")
+library("tsibble")
+library("feasts")
+library("fable")
+```
+
+```{r echo=FALSE,message=FALSE,results='hide'}
+# library("grid")
+# library("gridExtra")
+```
+
+# get data
+
+```{r message=FALSE, warning=FALSE}
+data("NOAA_df_1990", package = "STRbook")
+Tmax <- NOAA_df_1990 |> 
+  filter(proc == "Tmax"   # only max temperature
+         & month %in% 5:9   # May to September
+         & year == 1993      # year of 1993
+)
+Tmax$t <- Tmax$julian - min(Tmax$julian) + 1   # create a new time variable
+```
+
+get rid of excess cols
+
+```{r}
+Tmax = Tmax |> select(!(julian:day), -proc)
+```
+
+This just shows the lon is from -100 to -80, so you can split by, say, `lon < -95`.
+
+```{r }
+Tmax = Tmax |> filter(lon < -95)
+```
+
+# into tsibble world
+
+```{r}
+Tmax_tsib = Tmax |> 
+  select(-t) |> 
+  tsibble(key = c(id, lat, lon), index = date)
+```
+
+```{r}
+Tmax_tsib |> scan_gaps()
+```
+
+```{r}
+Tmax_tsib = Tmax_tsib |> fill_gaps()
+```
+
+```{r}
+five_tses = Tmax_tsib |> filter(id < 10000)
+```
+
+```{r}
+five_tses
+```
+
+```{r}
+five_tses |> autoplot()
+```
+
+## differencing
+
+```{r}
+Tmax_tsib <- Tmax_tsib |> 
+  mutate(z_diff = difference(z)) |> 
+  filter_index("1993-05-02" ~ .)
+```
+
+```{r}
+five_tses_diff = Tmax_tsib |> filter(id < 10000)
+```
+
+```{r}
+five_tses_diff |> autoplot(.vars = z_diff)
+# five_tses_diff |> filter(id == min(id)) |> autoplot(.vars = z_diff)
+```
+
+# out of tsibble world
+
+## to tibble
+
+```{r}
+Tmax_post_tsib_diff = Tmax_tsib |>
+  as_tibble() |> 
+  ungroup() |> 
+  arrange(lat)
+```
+
+## widen
+
+```{r}
+diff_data = Tmax_post_tsib_diff |> 
+  select(id, date, z_diff) |> 
+  pivot_wider(names_from = id, values_from = z_diff) |>
+  select(-date)
+```
+
+```{r}
+Lag0_cov_diff <- cov(diff_data, use = 'complete.obs')
+```
+
+```{r}
+# Lag0_cov_diff_long =
+tmprownames = rownames(Lag0_cov_diff)
+Lag0_cov_diff_long = as.data.frame(Lag0_cov_diff) |> 
+  # mutate(id1 = rownames(x = _)) |>
+  mutate(id1 = tmprownames) |>
+  pivot_longer(cols = !id1)
+
+```
+
+## plot
+```{r}
+diff_plot = Lag0_cov_diff_long |> 
+  mutate(
+    id1 = factor(id1, levels = Lag0_cov_diff_long$name[1:28], ordered = TRUE),
+    name = factor(name, levels = Lag0_cov_diff_long$name[1:28], ordered = TRUE)
+  ) |>
+  ggplot(aes(id1, name, fill = value)) +
+  geom_tile() +
+  scale_fill_gradient2(low = "red") +
+  ggtitle("Diff")
+
+diff_plot
+```
+
+# STL decomp
+
+```{r}
+five_tses |> 
+  model(
+    STL(z ~ season("1 year"))
+) |> 
+  components() |> 
+  autoplot()
+```
+
+```{r}
+five_tses |> 
+  model(
+    STL(z ~ season("1 year"))
+) |> 
+  components()
+```
+
+removing series with na's
+
+```{r}
+Tmax_tsib_no_nas = Tmax_tsib |> 
+  as_tibble() |> 
+  group_by(id) |> 
+  filter(!any(is.na(z))) |> 
+  as_tsibble(key = c(id, lat, lon), index = date)
+```
+
+```{r}
+stl_data = Tmax_tsib_no_nas |> 
+  model(
+    STL(z ~ season("1 year"))
+) |> 
+  components()
+```
+
+```{r}
+stl_data = stl_data |> 
+  as_tibble() |> 
+  arrange(lat) |> 
+  select(id, date, remainder)
+  
+```
+
+```{r}
+wide_data_stl = stl_data |> 
+  pivot_wider(names_from = id, values_from = remainder) |>
+  select(-date)
+```
+
+```{r}
+Lag0_cov_stl <- cov(wide_data_stl, use = 'complete.obs')
+```
+
+```{r}
+# Lag0_cov_diff_long =
+tmprownames = rownames(Lag0_cov_stl)
+Lag0_cov_stl_long = as.data.frame(Lag0_cov_stl) |> 
+  # mutate(id1 = rownames(x = _)) |>
+  mutate(id1 = tmprownames) |>
+  pivot_longer(cols = !id1)
+
+```
+
+## plot
+```{r}
+stl_plot = Lag0_cov_stl_long |> 
+  mutate(
+    id1 = factor(id1, levels = Lag0_cov_stl_long$name[1:28], ordered = TRUE),
+    name = factor(name, levels = Lag0_cov_stl_long$name[1:28], ordered = TRUE)
+  ) |>
+  ggplot(aes(id1, name, fill = value)) +
+  geom_tile() +
+  scale_fill_gradient2(low = "red") +  # midpoint = median(Lag0_cov_stl_long$value), 
+  ggtitle("STL")
+
+stl_plot
+```
+
+```{r}
+stl_plot
+diff_plot
+```
+
